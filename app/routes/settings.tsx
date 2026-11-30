@@ -21,7 +21,7 @@ import {
 import { AlertTriangle } from "lucide-react";
 import { data, isRouteErrorResponse, Link } from "react-router";
 import { db } from "~/db";
-import { and, eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { formatPrice } from "~/lib/utils";
 
 const settingsSchema = z.object({
@@ -55,24 +55,23 @@ export async function loader({ request }: Route.LoaderArgs) {
     throw data("User not found.", { status: 404 });
   }
 
-  const pendingChargebacks = db
+  const refundRequests = db
     .select({
       id: refunds.id,
+      status: refunds.status,
       courseTitle: courses.title,
       courseSlug: courses.slug,
-      amountPaid: purchases.amountPaid,
-      reason: refunds.reason,
+      refundAmount: purchases.amountPaid,
+      refundReason: refunds.refundReason,
+      declineReason: refunds.declineReason,
       requestedAt: refunds.requestedAt,
+      resolvedAt: refunds.resolvedAt,
     })
     .from(refunds)
     .innerJoin(purchases, eq(refunds.purchaseId, purchases.id))
     .innerJoin(courses, eq(purchases.courseId, courses.id))
-    .where(
-      and(
-        eq(purchases.userId, currentUserId),
-        eq(refunds.status, RefundStatus.Requested)
-      )
-    )
+    .where(eq(purchases.userId, currentUserId))
+    .orderBy(desc(refunds.requestedAt))
     .all();
 
   return {
@@ -83,7 +82,7 @@ export async function loader({ request }: Route.LoaderArgs) {
       bio: currentUser.bio,
       role: currentUser.role,
     },
-    pendingChargebacks,
+    refundRequests,
   };
 }
 
@@ -122,9 +121,12 @@ export async function action({ request }: Route.ActionArgs) {
 }
 
 export default function Settings({ loaderData }: Route.ComponentProps) {
-  const { user, pendingChargebacks } = loaderData;
+  const { user, refundRequests } = loaderData;
   const fetcher = useFetcher();
   const nameInputRef = useRef<HTMLInputElement>(null);
+  const requestedCount = refundRequests.filter(
+    (refundRequest) => refundRequest.status === RefundStatus.Requested
+  ).length;
 
   useEffect(() => {
     if (fetcher.state === "idle" && fetcher.data?.success) {
@@ -209,41 +211,94 @@ export default function Settings({ loaderData }: Route.ComponentProps) {
         </CardContent>
       </Card>
 
-      {pendingChargebacks.length > 0 && (
+      {refundRequests.length > 0 && (
         <Card className="mt-8 max-w-md">
           <CardHeader>
-            <h2 className="text-lg font-semibold">Pending Chargeback</h2>
-            <p className="text-sm text-muted-foreground">
-              {pendingChargebacks.length === 1
-                ? "One chargeback is waiting on us."
-                : `${pendingChargebacks.length} chargebacks are waiting on us.`}
-            </p>
+            <h2 className="text-lg font-semibold">Refund Requests</h2>
+            {requestedCount > 0 && (
+              <p className="text-sm text-muted-foreground">
+                {requestedCount === 1
+                  ? "1 Refund Request is waiting for a decision."
+                  : `${requestedCount} Refund Requests are waiting for a decision.`}
+              </p>
+            )}
           </CardHeader>
           <CardContent className="space-y-4">
-            {pendingChargebacks.map((chargeback) => (
-              <div key={chargeback.id} className="rounded-md border p-3">
+            {refundRequests.map((refundRequest) => (
+              <div key={refundRequest.id} className="rounded-md border p-3">
                 <div className="flex items-start justify-between gap-3">
                   <Link
-                    to={`/courses/${chargeback.courseSlug}`}
+                    to={`/courses/${refundRequest.courseSlug}`}
                     className="font-medium hover:underline"
                   >
-                    {chargeback.courseTitle}
+                    {refundRequest.courseTitle}
                   </Link>
-                  <span className="shrink-0 rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-900/30 dark:text-amber-300">
-                    Pending Chargeback
-                  </span>
+                  <RefundRequestStatusBadge status={refundRequest.status} />
                 </div>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  {formatPrice(chargeback.amountPaid)} · raised{" "}
-                  {new Date(chargeback.requestedAt).toLocaleDateString()}
+                  {formatPrice(refundRequest.refundAmount)} · requested{" "}
+                  {new Date(refundRequest.requestedAt).toLocaleDateString()}
                 </p>
-                <p className="mt-2 text-sm">{chargeback.reason}</p>
+                <p className="mt-2 text-sm">{refundRequest.refundReason}</p>
+                {refundRequest.status === RefundStatus.Approved &&
+                  refundRequest.resolvedAt && (
+                    <p className="mt-2 text-sm text-muted-foreground">
+                      Approved{" "}
+                      {new Date(refundRequest.resolvedAt).toLocaleDateString()}.
+                      We are sending the money back to the card you paid with
+                      — your bank may take a few days to show it.
+                    </p>
+                  )}
+                {refundRequest.status === RefundStatus.Declined && (
+                  <div className="mt-2 text-sm text-muted-foreground">
+                    <p>
+                      Declined
+                      {refundRequest.resolvedAt &&
+                        ` ${new Date(refundRequest.resolvedAt).toLocaleDateString()}`}
+                      .
+                    </p>
+                    {refundRequest.declineReason && (
+                      <p className="mt-1">{refundRequest.declineReason}</p>
+                    )}
+                  </div>
+                )}
               </div>
             ))}
           </CardContent>
         </Card>
       )}
     </div>
+  );
+}
+
+const REFUND_REQUEST_BADGES: Record<
+  RefundStatus,
+  { label: string; className: string }
+> = {
+  [RefundStatus.Requested]: {
+    label: "Requested",
+    className:
+      "bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300",
+  },
+  [RefundStatus.Approved]: {
+    label: "Approved",
+    className:
+      "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-300",
+  },
+  [RefundStatus.Declined]: {
+    label: "Declined",
+    className: "bg-muted text-muted-foreground",
+  },
+};
+
+function RefundRequestStatusBadge({ status }: { status: RefundStatus }) {
+  const badge = REFUND_REQUEST_BADGES[status];
+  return (
+    <span
+      className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${badge.className}`}
+    >
+      {badge.label}
+    </span>
   );
 }
 
